@@ -1,6 +1,6 @@
 local function IronmonVS()
 	local self = {
-		version = "1.50",
+		version = "1.51",
 		name = "Ironmon VS",
 		author = "WaffleSmacker",
 		description = "Created for Ironmon VS. Used to send data to the website.",
@@ -12,7 +12,7 @@ local function IronmonVS()
 	-- Executed when the user clicks the "Check for Updates" button while viewing the extension details within the Tracker's UI
 	function self.checkForUpdates()
 		local versionCheckUrl = string.format("https://api.github.com/repos/%s/releases/latest", self.github)
-		local versionResponsePattern = '"tag_name":%s+"%w+(%d+%.%d+)"' -- matches "1.0" in "tag_name": "v1.0"
+		local versionResponsePattern = '"tag_name"%s*:%s*"v?(%d+[%d%.]*)"' -- matches "1.51" / "10.0" / "1.51.1"
 		local downloadUrl = string.format("https://github.com/%s/releases/latest", self.github)
 		local compareFunc = function(a, b) return a ~= b and not Utils.isNewerVersion(a, b) end -- if current version is *older* than online version
 		local isUpdateAvailable = Utils.checkForVersionUpdate(versionCheckUrl, self.version, versionResponsePattern, compareFunc)
@@ -182,7 +182,7 @@ local function IronmonVS()
 		profileName = "IronmonVS",
 		version     = 1,           -- legacy re-patch lever; baseAdler now auto-forces a re-patch on any IPS change
 		romSize     = 16777216,    -- 16MB FireRed
-		baseAdler   = 0x95ef1c70,  -- adler32 of the correctly-patched IronmonVS base ROM (matches Build/IronMonVS.ips)
+		baseAdler   = 0x4f362581,  -- adler32 of the correctly-patched IronmonVS base ROM (matches Build/IronMonVS.ips)
 		sourceAdler = 0x57240b31,  -- adler32 of the expected vanilla FireRed (USA) source
 		ready       = false,       -- set true by self.checkSetup() once everything is in place
 		warnActive  = false,       -- show the "Set up IronmonVS" banner
@@ -275,12 +275,7 @@ local function IronmonVS()
 
 	-- Function to write data to JSON file
 	local function writeDataToFile(data)
-		local file = io.open(self.Paths.DataOutput, "w")
-		if not file then
-			return false, "Failed to open data file for writing"
-		end
-		
-		-- Build JSON object
+		-- Build JSON object completely in memory BEFORE opening/truncating the file on disk
 		local jsonContent = "{\n"
 		jsonContent = jsonContent .. '  "seedNumber": ' .. tostring(data.seedNumber) .. ",\n"
 		jsonContent = jsonContent .. '  "playTime": "' .. escapeJson(data.playTime) .. '",\n'
@@ -356,7 +351,11 @@ local function IronmonVS()
 		if okExtra and encoded then extraJson = encoded end
 		jsonContent = jsonContent .. '  "extra": ' .. extraJson .. "\n"
 		jsonContent = jsonContent .. "}"
-		
+
+		local file = io.open(self.Paths.DataOutput, "w")
+		if not file then
+			return false, "Failed to open data file for writing"
+		end
 		file:write(jsonContent)
 		file:close()
 		return true, ""
@@ -732,6 +731,10 @@ local function IronmonVS()
 		return nil
 	end
 
+	-- Forward-declared so collectSimplifiedData can reuse the fast 20-line header reader
+	-- (avoids legacy os.execute("dir") cmd flashes and multi-MB .log slurps).
+	local getLoadedSeed
+
 	-- Simplified data collection function
 	local function collectSimplifiedData(pokemon)
 		local info = {}
@@ -742,119 +745,35 @@ local function IronmonVS()
 		local seedNumber = Main.currentSeed
 		local playTime = Program.GameTimer:getText()
 		local currentDate = os.date("%Y-%m-%d")
-		local pokemonName = PokemonData.Pokemon[pokemon.pokemonID].name or "Unknown Pokemon"
-		local abilityName = AbilityData.Abilities[PokemonData.getAbilityId(pokemon.pokemonID, pokemon.abilityNum)].name
-		local type_1 = getPokemonOrDefault(pokemon.PokemonId).types[1]
-		local type_2 = getPokemonOrDefault(pokemon.PokemonId).types[2]
-		local move_1 = MoveData.Moves[pokemon.moves[1].id].name
-		local move_2 = MoveData.Moves[pokemon.moves[2].id].name
-		local move_3 = MoveData.Moves[pokemon.moves[3].id].name
-		local move_4 = MoveData.Moves[pokemon.moves[4].id].name
+		local monData = PokemonData.Pokemon[pokemon.pokemonID] or {}
+		local pokemonName = monData.name or "Unknown Pokemon"
+		local abilityEntry = AbilityData.Abilities[PokemonData.getAbilityId(pokemon.pokemonID, pokemon.abilityNum)]
+		local abilityName = (abilityEntry and abilityEntry.name) or "Unknown"
+		local monTypes = monData.types or (getPokemonOrDefault(pokemon.pokemonID).types) or {}
+		local type_1 = monTypes[1] or ""
+		local type_2 = monTypes[2] or ""
+		local function safeMoveName(slot)
+			local m = pokemon.moves and pokemon.moves[slot]
+			local entry = m and m.id and MoveData.Moves[m.id]
+			return (entry and entry.name) or ""
+		end
+		local move_1 = safeMoveName(1)
+		local move_2 = safeMoveName(2)
+		local move_3 = safeMoveName(3)
+		local move_4 = safeMoveName(4)
 
 		local highestMilestone, allMilestones = getHighestMilestone()
 		local favoritePokemon = getFavoritePokemonName()
 		local trainerCount = getTotalDefeatedTrainers(false)
 		local dungeonClears = getDungeonFullClears()
 		
-		-- Get current route name
-		local routeName = RouteData.Info[TrackerAPI.getMapId()].name or "Unknown Area"
+		-- Get current route name (guarded against unmapped interiors / warp transitions)
+		local routeInfo = RouteData.Info[TrackerAPI.getMapId()]
+		local routeName = (routeInfo and routeInfo.name) or "Unknown Area"
 		
-		-- Get RandomSeed from RandomizerLog if available
-		-- The log must be parsed via RandomizerLog.parseLog(filepath) first
-		-- Competition premade-ROM mode takes priority: read the seed straight from the
-		-- log next to the loaded ROM (set by the IronmonVS monitor's forced-seed generation).
-		local randomSeed = getPremadeRomSeed()
-		local success, result = pcall(function()
-			if randomSeed ~= nil then return randomSeed end
-			if type(RandomizerLog) == "table" then
-				if type(RandomizerLog.Data) == "table" then
-					-- First check if already parsed
-					if type(RandomizerLog.Data.Settings) == "table" then
-						local seed = seedToString(RandomizerLog.Data.Settings.RandomSeed)
-						if seed then return seed end
-					end
-
-					-- If RandomSeed is nil, the log may not have been parsed yet
-					-- Try to find and read the log file directly
-					local logPath = nil
-					
-					-- Check for the loaded log path (set when tracker loads the log)
-					if type(RandomizerLog.loadedLogPath) == "string" and RandomizerLog.loadedLogPath ~= "" then
-						logPath = RandomizerLog.loadedLogPath
-					end
-					
-					-- If no loaded path, try to autodetect it using the tracker's built-in function
-					-- This uses the same logic the tracker uses to find log files
-					if (not logPath or not FileManager.fileExists(logPath)) and type(LogOverlay) == "table" and type(LogOverlay.getLogFileAutodetected) == "function" then
-						logPath = LogOverlay.getLogFileAutodetected()
-					end
-					
-					-- Fallback: manually find the log file if autodetect didn't work
-					-- The log file is in the tracker folder (parent of extensions folder)
-					-- Note: We don't assume any specific tracker folder name - the only constant
-					-- is that there's an "extensions" folder inside the tracker folder
-					if (not logPath or not FileManager.fileExists(logPath)) then
-						-- Get the tracker folder by going up one level from extensions folder
-						-- customFolderPath will be something like: "C:\...\TrackerName\extensions\"
-						-- We extract the parent directory to get: "C:\...\TrackerName\"
-						local customFolderPath = FileManager.getCustomFolderPath()
-						if customFolderPath and customFolderPath ~= "" then
-							-- Remove trailing slash if present
-							local trimmedPath = customFolderPath:match("^(.+)[/\\]$") or customFolderPath
-							-- Remove the last directory (extensions) to get the tracker folder
-							-- This works regardless of what the tracker folder is named
-							local trackerFolder = trimmedPath:match("^(.+)[/\\][^/\\]+$") or trimmedPath
-							
-							if trackerFolder and trackerFolder ~= "" then
-								-- Look for .log files in the tracker folder
-								local possibleLogs = FileManager.getFilesInDirectory(trackerFolder, "*.log")
-								if possibleLogs and #possibleLogs > 0 then
-									-- Use the first .log file found (or try to match ROM name)
-									for _, logFile in ipairs(possibleLogs) do
-										local fullPath = trackerFolder .. FileManager.slash .. logFile
-										if FileManager.fileExists(fullPath) then
-											logPath = fullPath
-											break
-										end
-									end
-								end
-							end
-						end
-					end
-					
-					-- If we found a log file, try to read and parse it
-					if logPath and FileManager.fileExists(logPath) then
-						local logLines = FileManager.readLinesFromFile(logPath)
-						if logLines and #logLines >= 2 then
-							-- Use parseRandomizerSettings to parse just the settings
-							if type(RandomizerLog.parseRandomizerSettings) == "function" then
-								RandomizerLog.parseRandomizerSettings(logLines)
-								-- Check again after parsing
-								if type(RandomizerLog.Data.Settings) == "table" then
-									local seed = seedToString(RandomizerLog.Data.Settings.RandomSeed)
-									if seed then return seed end
-								end
-							end
-
-							-- Fallback: parse manually using the pattern
-							if type(RandomizerLog.Patterns) == "table" and type(RandomizerLog.Patterns.RandomizerSeed) == "string" then
-								local pattern = RandomizerLog.Patterns.RandomizerSeed
-								local seed = seedToString(string.match(logLines[2] or "", pattern))
-								if seed then return seed end
-							end
-
-							-- Last resort: try simple pattern matching
-							local seed = seedToString(string.match(logLines[2] or "", "Random Seed:%s*(%d+)"))
-							if seed then return seed end
-						end
-					end
-				end
-			end
-			return nil
-		end)
-		if success and result then
-			randomSeed = result
-		end
+		-- Read RandomSeed using the fast 20-line header reader (zero cmd.exe flashes, no multi-MB slurp)
+		local okSeed, randomSeed = pcall(function() return getLoadedSeed and getLoadedSeed() or nil end)
+		if not okSeed then randomSeed = nil end
 
 		-- Calculate badge count (badges are earned from brock through giovanni)
 		local badgeCount = 0
@@ -965,6 +884,7 @@ local function IronmonVS()
 		PokemonDead = false,
 		RunEndRecorded = false,   -- run-over (death or champ) recorded once, for the end-of-run grace
 		LastMilestone = nil,
+		MilestoneSig = nil,       -- full 14-bit signature of all MILESTONE_ORDER flags (handles out-of-order gyms)
 		FirstPokemonChosen = false,
 		LastTrainerCount = 0,
 		BeatTrainer102 = false,
@@ -997,7 +917,9 @@ local function IronmonVS()
 		V.PokemonDead = false
 		V.RunEndRecorded = false
 		self.RunEnd.at = nil
+		if self.CompareCard then self.CompareCard.text = nil end
 		V.LastMilestone = nil
+		V.MilestoneSig = nil
 		V.FirstPokemonChosen = false
 		V.LastTrainerCount = 0
 		V.BeatTrainer102 = false
@@ -1049,6 +971,16 @@ local function IronmonVS()
 		end
 	end
 
+	-- Build a 14-char "0"/"1" signature across all MILESTONE_ORDER flags so beating
+	-- flexible gyms out of index order (e.g. Surge/Erika/Koga after Sabrina/Blaine) still triggers a write.
+	local function milestoneSignature(allMilestones)
+		local bits = {}
+		for i = 1, #self.MILESTONE_ORDER do
+			bits[i] = (allMilestones and allMilestones[self.MILESTONE_ORDER[i]]) and "1" or "0"
+		end
+		return table.concat(bits)
+	end
+
 	-- Check for milestone changes and write data to file
 	local function checkForMilestoneUpdate()
 		if not Program.isValidMapLocation() then
@@ -1067,13 +999,15 @@ local function IronmonVS()
 			return
 		end
 
-		local currentMilestone = getHighestMilestone()
+		local currentMilestone, allMilestones = getHighestMilestone()
+		local currentSig = milestoneSignature(allMilestones)
 
-		-- If milestone changed, send notification
-		if currentMilestone and currentMilestone ~= V.LastMilestone then
+		-- Trigger whenever ANY milestone flag changed (handles flexible gym order)
+		if currentMilestone and (currentMilestone ~= V.LastMilestone or currentSig ~= V.MilestoneSig) then
 			local data = collectSimplifiedData(leadPokemon)
 			writeDataToFile(data)
 			V.LastMilestone = currentMilestone
+			V.MilestoneSig = currentSig
 			-- Update trainer count when milestone changes
 			V.LastTrainerCount = data.trainerCount or 0
 		end
@@ -1307,8 +1241,9 @@ local function IronmonVS()
 			-- Check if player has milestone progress to set LastMilestone and LastTrainerCount
 			local leadPokemon = Tracker.getPokemon(1, true) or Tracker.getDefaultPokemon()
 			if PokemonData.isValid(leadPokemon.pokemonID) then
-				local currentMilestone = getHighestMilestone()
+				local currentMilestone, allMilestones = getHighestMilestone()
 				local V = self.PerSeedVars
+				V.MilestoneSig = milestoneSignature(allMilestones)
 				if currentMilestone then
 					V.LastMilestone = currentMilestone
 					-- Initialize trainer count
@@ -1363,10 +1298,15 @@ local function IronmonVS()
 		if Program.isValidMapLocation() then
 			local hpPercentage = self.getHpPercent()
 			if hpPercentage ~= nil and hpPercentage == 0 and V.PokemonDead == false then
-				V.PokemonDead = true
-				self.markRunEnded()   -- start the end-of-run grace (suppress "wrong seed" churn)
-				local data = collectSimplifiedData(leadPokemon)
-				writeDataToFile(data)
+				local okData, data = pcall(collectSimplifiedData, leadPokemon)
+				if okData and type(data) == "table" and data.pokemonID ~= nil then
+					data.isOngoingRun = false
+					local okWrite, wrote = pcall(writeDataToFile, data)
+					if okWrite and wrote then
+						V.PokemonDead = true
+						self.markRunEnded()   -- start the end-of-run grace (suppress "wrong seed" churn)
+					end
+				end
 			end
 		end
 
@@ -1531,7 +1471,7 @@ local function IronmonVS()
 		return nil
 	end
 
-	local function getLoadedSeed()
+	getLoadedSeed = function()
 		local now = os.time()
 		if now - (self.LoadedSeed.lastRead or 0) < 2 then
 			return self.LoadedSeed.value
@@ -1767,6 +1707,10 @@ local function IronmonVS()
 		C.resetAt = os.time()
 		C.lastTick = nil
 		loadedVarsThisSeed = false   -- the game restarts, so the per-seed baseline must be rebuilt
+		if self.DeathTrack then
+			self.DeathTrack.reset()
+			if self.DeathTrack.path then pcall(os.remove, self.DeathTrack.path) end
+		end
 		pcall(function() client.reboot_core() end)
 	end
 
@@ -2198,7 +2142,7 @@ local function IronmonVS()
 	function DeathTrack.update()
 		local D = DeathTrack
 		D.frame = D.frame + 1
-		if D.frame % 30 == 0 then D.checkResetRequest() end
+		if D.testOn and D.frame % 30 == 0 then D.checkResetRequest() end
 		if D.testOn and D.diagLeft > 0 and D.frame % 60 == 0 then D.diag("tick") end
 		if not isPlayingFRLG() then return end
 		-- Test mode tracks regardless of the run-start guards: the harness lives in savestates.
@@ -2209,6 +2153,12 @@ local function IronmonVS()
 		if not inBattle and D.frame % 4 ~= 0 then return end
 		local hp, mhp, st, b = LeadMem.read()
 		if mhp == 0 then return end
+		-- A living lead Pokemon cannot already have a final cause of death (clears stale
+		-- D.cause restored from run_stats.json after a same-seed reset or savestate reload).
+		if hp > 0 and D.cause ~= nil then
+			D.cause = nil
+			D.save()
+		end
 		if inBattle then
 			-- Remember the last entry script (see ENTRY_CAUSES) for the shared damage tail.
 			local tag = D.lookup(Memory.readdword(LeadMem.addr("gBattlescriptCurrInstr", D.PC)))
@@ -2501,9 +2451,13 @@ local function IronmonVS()
 		return ghostSpritePath
 	end
 
+	local lastGhostOut = nil
+	local lastGhostWriteAt = 0
+
 	-- Read my overworld tile from gObjectEvents[0]; write ghost_out.json for the monitor.
+	-- Change-gated (+ 3s heartbeat) so stationary players avoid 15 Hz disk/AV churn.
 	local function ghostWriteSelf()
-		if not GHOST_ENABLED or not ghostOutPath then return end
+		if not GHOST_ENABLED or not ghostOutPath or not isPlayingFRLG() then return end
 		if questLogPlaying() then return end   -- the recap walks a replay, not the player
 		local x = Memory.readword(GHOST_OBJEVENTS + 0x10)
 		local y = Memory.readword(GHOST_OBJEVENTS + 0x12)
@@ -2529,8 +2483,15 @@ local function IronmonVS()
 			out = out .. string.format(',"hp":%d,"mhp":%d,"st":%d', hp, mhp, st)
 		end
 		out = out .. "}"
+		local now = os.time()
+		if out == lastGhostOut and (now - lastGhostWriteAt) < 3 then return end
 		local file = io.open(ghostOutPath, "w")
-		if file then file:write(out); file:close() end
+		if file then
+			file:write(out)
+			file:close()
+			lastGhostOut = out
+			lastGhostWriteAt = now
+		end
 	end
 
 	-- Read other players (TSV: name<TAB>map<TAB>x<TAB>y<TAB>d<TAB>f) into ghostPlayers.
@@ -2836,35 +2797,40 @@ local function IronmonVS()
 			return
 		end
 		ghostFrame = ghostFrame + 1   -- Lua doubles hold this exactly for years; no wrap needed
-		if ghostFrame % 4 == 0 then      -- file I/O throttled to ~15 Hz
+		if ghostFrame % 4 == 0 then      -- staggered ~15 Hz file I/O
 			pcall(ghostWriteSelf)
+		elseif ghostFrame % 4 == 2 then
 			pcall(ghostReadOthers)
 		end
-		-- Smoothness without flicker: force a per-frame tracker redraw while anything that moves a
-		-- ghost on screen is happening. That's EITHER a ghost animating (moving/gliding/fading) OR
-		-- -- crucially -- the world scrolling under a stationary ghost because *you* are walking:
-		-- the ghost's screen position is derived from the camera offset, so if we only redrew at
-		-- the idle ~2Hz rate while you moved, stationary ghosts would visibly lag behind the world.
-		-- When nothing's moving we let the tracker fall back to its ~2Hz redraw (saves CPU).
-		-- (Ghosts are drawn in self.afterRedraw, which runs on each redraw.)
+		-- Smoothness without flicker: force a per-frame tracker redraw ONLY when a ghost on
+		-- OUR CURRENT MAP (and while not in battle) needs smooth drawing. Filtering by myMap
+		-- avoids pinning BizHawk at 60 Hz redraws whenever someone walks elsewhere in Kanto.
 		local scoxNow = readS16(GHOST_SCO_X)
 		local scoyNow = readS16(GHOST_SCO_Y)
-		local active = (gFrameScox ~= nil and (scoxNow ~= gFrameScox or scoyNow ~= gFrameScoy)
-			and #ghostPlayers > 0)   -- world is scrolling and there's a ghost to keep pinned
+		local scrolled = (gFrameScox ~= nil and (scoxNow ~= gFrameScox or scoyNow ~= gFrameScoy))
 		gFrameScox = scoxNow
 		gFrameScoy = scoyNow
-		if ghostSayAnimating(ghostSelfSay) then active = true end   -- my bubble fading in/out
-		if ghostVitalsChanged and #ghostPlayers > 0 then active = true end   -- an HP bar moved
+		local vitalsMoved = ghostVitalsChanged
 		ghostVitalsChanged = false
+		if Battle ~= nil and Battle.inBattleScreen then return end
+		local myMap = (TrackerAPI and TrackerAPI.getMapId and TrackerAPI.getMapId()) or 0
+		local active = ghostSayAnimating(ghostSelfSay)   -- my bubble fading in/out
+		local hasLocalGhost = false
 		for _, g in ipairs(ghostPlayers) do
-			if g.dying                                                               -- death fade-out
-				or (ghostFrame - g.lastMoveFrame) < GHOST_WALK_HOLD                   -- moving/gliding
-				or (ghostFrame - g.firstSeen) < GHOST_FADE_FRAMES                     -- fading in
-				or (ghostFrame - g.lastSeen) > (GHOST_TTL - GHOST_FADE_FRAMES)       -- fading out
-				or ghostSayAnimating(g.say) then                                     -- bubble fading in/out
-				active = true
-				break
+			if g.map == myMap then
+				hasLocalGhost = true
+				if g.dying                                                               -- death fade-out
+					or (ghostFrame - g.lastMoveFrame) < GHOST_WALK_HOLD                   -- moving/gliding
+					or (ghostFrame - g.firstSeen) < GHOST_FADE_FRAMES                     -- fading in
+					or (ghostFrame - g.lastSeen) > (GHOST_TTL - GHOST_FADE_FRAMES)       -- fading out
+					or ghostSayAnimating(g.say) then                                     -- bubble fading in/out
+					active = true
+					break
+				end
 			end
+		end
+		if hasLocalGhost and (scrolled or vitalsMoved) then
+			active = true
 		end
 		if active and Program and Program.Frames then
 			Program.Frames.waitToDraw = 0
@@ -2883,7 +2849,7 @@ local function IronmonVS()
 	local PUDDLE_ENABLED = true
 	local PUDDLE_IN_FILE = "puddle_in.txt"     -- written by the monitor, read here (TSV)
 	local PUDDLE_NEAR = 1                        -- Chebyshev tile distance that reveals the info panel
-	local PUDDLE_READ_EVERY = 30                -- frames between file re-reads (~0.5s; monitor writes ~2/min)
+	local PUDDLE_READ_EVERY = 120               -- frames between file re-reads (~2s; monitor writes ~2/min)
 	local PUDDLE_FILL = 0xFFFF3030             -- ARGB red base (alpha applied per-draw)
 	local PUDDLE_FILL_A = 70                     -- faded fill opacity
 	local PUDDLE_EDGE_A = 120                    -- slightly stronger rim
@@ -3267,7 +3233,20 @@ local function IronmonVS()
 		local src = readWholeFile(romPath)
 		if not src then gui.addmessage("IronmonVS: couldn't read that ROM."); return end
 		if #src ~= S.romSize then
-			gui.addmessage("IronmonVS: that's not a 16MB GBA ROM -- pick your FireRed ROM.")
+			gui.addmessage("IronmonVS: that's not a 16MB GBA ROM -- pick your FireRed (USA) v1.1 ROM.")
+			return
+		end
+		-- Verify GBA header game code (0xAC..0xAF = "BPRE" for FireRed USA) and revision byte
+		-- (0xBC = 0x00 for v1.0, 0x01 for v1.1 / Rev 1). Patching v1.0 shifts hooks by 0x14 bytes.
+		local gameCode = string.sub(src, 0xAD, 0xB0)
+		local romRev = string.byte(src, 0xBD)
+		if gameCode ~= "BPRE" then
+			gui.addmessage("IronmonVS: that's not Pokemon FireRed (USA) (got code " .. tostring(gameCode) .. ").")
+			return
+		end
+		if romRev ~= 1 then
+			gui.addmessage("IronmonVS: you selected FireRed v1." .. tostring(romRev or "?")
+				.. " -- please pick FireRed (USA) v1.1 (Rev 1)!")
 			return
 		end
 
@@ -3350,11 +3329,58 @@ local function IronmonVS()
 	end
 	-- =================== END FIRST-TIME SETUP =========================================
 
+	-- =================== POST-DEATH "HOW DID I DO?" CARD ==============================
+	-- Written by VsMonitor.py (seed_compare.txt) right after a finished run uploads.
+	-- Shows aggregate rank among already-finished runs only (zero live-run spoilers).
+	self.CompareCard = { path = nil, lastTs = 0, text = nil, sub = nil, expiresAt = 0 }
+
+	local function pollCompareCard()
+		local C = self.CompareCard
+		if not C.path or not (self.PerSeedVars.PokemonDead or self.RunEnd.at) then return end
+		local now = os.time()
+		if C.text and now >= C.expiresAt then C.text = nil; return end
+		local f = io.open(C.path, "r")
+		if not f then return end
+		local line = f:read("*l")
+		f:close()
+		if not line then return end
+		local ord, rnk, tot, outl, tied, won, ts = line:match("^(%d+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)")
+		ts = tonumber(ts)
+		if not ts or ts <= C.lastTs or (now - ts) > 20 then return end
+		C.lastTs = ts
+		ord, rnk, tot, outl = tonumber(ord), tonumber(rnk), tonumber(tot), tonumber(outl)
+		local prefix = (ord and ord > 0) and ("Seed #" .. ord) or "This seed"
+		if tot <= 1 then
+			C.text = prefix .. " - First to finish!"
+			C.sub = "No other finished runs yet"
+		else
+			C.text = string.format("%s - #%d of %d finished", prefix, rnk, tot)
+			if outl > 0 then
+				C.sub = string.format("You outlasted %d player%s!", outl, outl == 1 and "" or "s")
+			else
+				C.sub = (won == "1") and "Champion clear!" or "Tough seed!"
+			end
+		end
+		C.expiresAt = now + 12
+	end
+
+	local function drawCompareCard()
+		local C = self.CompareCard
+		if not C.text or os.time() >= C.expiresAt then C.text = nil; return end
+		local x, y, w, h = 4, 130, 232, 26
+		gui.drawRectangle(x, y, w, h, 0xFFE6C24C, 0xE6141822)
+		Drawing.drawText(x + 5, y + 3, C.text, 0xFFFFE066, 0xFF000000)
+		if C.sub then
+			Drawing.drawText(x + 5, y + 14, C.sub, 0xFFDCE6F2, 0xFF000000)
+		end
+	end
+
 	-- Executed once every 30 frames or after any redraw event is scheduled
 	function self.afterRedraw()
 		updateMonitorWarning()
 		readSeedDisplay()
 		updateSeedCheck()
+		pcall(pollCompareCard)
 		-- Setup-needed is the most fundamental problem (can't play at all), then monitor-down.
 		if self.Setup.warnActive and not self.Setup.ready then
 			drawSetupBanner()
@@ -3376,6 +3402,7 @@ local function IronmonVS()
 			end
 		end
 		drawSeedDisplay()
+		pcall(drawCompareCard)
 		pcall(ghostDraw)  -- ghost players (removable)
 		pcall(ghostSayDrawSelf)  -- my own ghost chat bubble (removable with ghost players)
 		pcall(puddleDraw)  -- death puddles (removable)
@@ -3435,6 +3462,7 @@ local function IronmonVS()
 	function self.startup()
 		-- Build out paths to files within the extension folder
 		local extFolderPath = FileManager.getCustomFolderPath() .. "IronmonVS" .. FileManager.slash
+		self.CompareCard.path = extFolderPath .. "seed_compare.txt"
 		self.Paths.DataOutput = extFolderPath .. self.DATA_OUTPUT_FILE
 		self.Paths.Heartbeat = extFolderPath .. self.HEARTBEAT_FILE
 		self.Paths.SeedDisplay = extFolderPath .. self.SEED_DISPLAY_FILE
@@ -3477,11 +3505,14 @@ local function IronmonVS()
 		-- Create extension folder if it doesn't exist
 		os.execute("mkdir \"" .. extFolderPath .. "\" 2>nul")
 
-		-- Initialize data file with empty JSON object
-		local file = io.open(self.Paths.DataOutput, "w")
-		if file then
-			file:write("{}")
-			file:close()
+		-- Initialize data file with empty JSON object only if it doesn't already exist
+		-- (never truncate an unsent death/milestone snapshot written while the Monitor was closed).
+		if not FileManager.fileExists(self.Paths.DataOutput) then
+			local file = io.open(self.Paths.DataOutput, "w")
+			if file then
+				file:write("{}")
+				file:close()
+			end
 		end
 
 		-- Clear any ghost_in.txt left over from a previous session. A stale file would otherwise
